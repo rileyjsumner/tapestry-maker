@@ -1,11 +1,12 @@
 import DmcPicker from './DmcPicker'
-import { getSymbol } from '../utils/crossStitch'
+import StitchSymbol from './StitchSymbol'
 
 function PalettePanel({
   colorCount,
   paletteColors,
   selectedBrushIndex,
   craft = 'crochet',
+  symbolsByHex,
   onColorCountChange,
   onSelectBrush,
   onUpdateBrushColor,
@@ -46,7 +47,7 @@ function PalettePanel({
                 aria-pressed={selectedBrushIndex === brushIndex}
               >
                 <span className="brush-symbol" aria-hidden="true">
-                  {getSymbol(brushIndex)}
+                  <StitchSymbol id={symbolsByHex?.[colorValue]} size="100%" />
                 </span>
                 <span>Brush {brushIndex + 1}</span>
               </button>

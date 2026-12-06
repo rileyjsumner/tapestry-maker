@@ -5,23 +5,26 @@ import PalettePanel from './components/PalettePanel'
 import PixelGrid from './components/PixelGrid'
 import ProjectForm from './components/ProjectForm'
 import TopNav from './components/TopNav'
-import quantizeMedianCut from './utils/quantizeMedianCut'
 import {
   getC2cTierCount,
   getStitchRunsForTier,
 } from './utils/c2cTiers'
 import EditToolbar from './components/EditToolbar'
+import { TOOLS } from './components/editTools'
 import MergeBrushesModal from './components/MergeBrushesModal'
+import ImageImportModal from './components/ImageImportModal'
 import CrossStitchPanel from './components/CrossStitchPanel'
 import CrossStitchLegend from './components/CrossStitchLegend'
-import { DMC_LIST, getDmcByHex, nearestDmc } from './utils/dmc'
+import SymbolPickerModal from './components/SymbolPickerModal'
+import ExportPdfModal from './components/ExportPdfModal'
+import { SYMBOL_IDS, assignSymbols } from './utils/stitchSymbols'
+import { DMC_LIST, getDmcByHex } from './utils/dmc'
 import {
   AIDA_COUNTS,
   DEFAULT_AIDA_COUNT,
   EMPTY_COLOR,
   HOOP_SIZES,
   countCellsOutsideCircle,
-  getSymbol,
 } from './utils/crossStitch'
 
 const DEFAULT_PALETTE = ['#111111', '#ffffff', '#d14343', '#3b82f6']
@@ -53,16 +56,15 @@ function App() {
   const [hoopId, setHoopId] = useState('')
   const [hoopCenter, setHoopCenter] = useState(null)
   const [bwMode, setBwMode] = useState(false)
+  const [pendingImage, setPendingImage] = useState(null)
+  const [symbolOverrides, setSymbolOverrides] = useState({})
+  const [symbolPickerHex, setSymbolPickerHex] = useState(null)
+  const [showExportModal, setShowExportModal] = useState(false)
 
   const isCrossStitch = project?.craft === 'crossStitch'
 
   const fileInputRef = useRef(null)
   const imageInputRef = useRef(null)
-
-  const rgbToHex = (r, g, b) => {
-    const toTwo = (value) => value.toString(16).padStart(2, '0')
-    return `#${toTwo(r)}${toTwo(g)}${toTwo(b)}`
-  }
 
   const handleCreateProject = (event) => {
     event.preventDefault()
@@ -81,6 +83,7 @@ function App() {
     }
 
     setErrorMessage('')
+    resetHistory()
     const nextCraft = craftInput === 'crossStitch' ? 'crossStitch' : 'crochet'
     const parsedAida = Number.parseInt(aidaCountInput, 10)
     setProject({
@@ -93,6 +96,7 @@ function App() {
     setHoopId('')
     setHoopCenter(null)
     setBwMode(false)
+    setSymbolOverrides({})
     setColorCount('4')
     setPaletteColors(nextCraft === 'crossStitch' ? DEFAULT_DMC_PALETTE : DEFAULT_PALETTE)
     setSelectedBrushIndex(0)
@@ -105,12 +109,14 @@ function App() {
   }
 
   const handleNewProject = () => {
+    resetHistory()
     setProject(null)
     setPixelColors([])
     setEditorMode('edit')
     setSelectedBrushIndex(0)
     setHoopId('')
     setHoopCenter(null)
+    setSymbolOverrides({})
     setPaletteColors(DEFAULT_PALETTE)
     setColorCount('4')
     setErrorMessage('')
@@ -167,6 +173,11 @@ function App() {
     )
     
     if (oldColor !== nextColor) {
+      setSymbolOverrides((previous) => {
+        if (!(oldColor in previous)) return previous
+        const { [oldColor]: moved, ...rest } = previous
+        return nextColor in rest ? rest : { ...rest, [nextColor]: moved }
+      })
       setPixelColors((previousPixels) =>
         previousPixels.map((colorValue) =>
           colorValue === oldColor ? nextColor : colorValue,
@@ -175,13 +186,10 @@ function App() {
     }
   }
 
-  const symbolsByHex = useMemo(() => {
-    const map = {}
-    paletteColors.forEach((hex, index) => {
-      if (!(hex in map)) map[hex] = getSymbol(index)
-    })
-    return map
-  }, [paletteColors])
+  const symbolsByHex = useMemo(
+    () => assignSymbols(paletteColors, symbolOverrides),
+    [paletteColors, symbolOverrides],
+  )
 
   const legendEntries = useMemo(() => {
     if (!isCrossStitch) return []
@@ -277,7 +285,48 @@ function App() {
     })
   }
 
+  // Recolor every cell connected (4-way) to this one that shares its color.
+  // Chunk eraser uses EMPTY_COLOR; Fill uses the selected brush color.
+  const floodFill = (pixelIndex, newColor) => {
+    setPixelColors((previousPixels) => {
+      if (!project || pixelIndex < 0 || pixelIndex >= previousPixels.length) {
+        return previousPixels
+      }
+      const target = previousPixels[pixelIndex]
+      if (target === newColor) return previousPixels
+      const { width, height } = project
+      const nextPixels = [...previousPixels]
+      const stack = [pixelIndex]
+      nextPixels[pixelIndex] = newColor
+      while (stack.length) {
+        const i = stack.pop()
+        const x = i % width
+        const y = (i - x) / width
+        const neighbors = []
+        if (x > 0) neighbors.push(i - 1)
+        if (x < width - 1) neighbors.push(i + 1)
+        if (y > 0) neighbors.push(i - width)
+        if (y < height - 1) neighbors.push(i + width)
+        for (const n of neighbors) {
+          if (nextPixels[n] === target) {
+            nextPixels[n] = newColor
+            stack.push(n)
+          }
+        }
+      }
+      return nextPixels
+    })
+  }
+
   const handlePixelPointerDown = (pixelIndex) => {
+    if (editTool === 'chunk') {
+      floodFill(pixelIndex, EMPTY_COLOR)
+      return
+    }
+    if (editTool === 'fill') {
+      floodFill(pixelIndex, selectedBrushColor)
+      return
+    }
     setIsPainting(true)
     paintPixel(pixelIndex)
   }
@@ -456,6 +505,98 @@ function App() {
     }
   }, [])
 
+  // ---------- Undo / redo ----------
+  // Snapshot history of the editable document. Every change to pixels, palette or symbol
+  // choices is recorded automatically; a drag stroke counts as one change.
+  const HISTORY_LIMIT = 100
+  const historyRef = useRef({ undo: [], redo: [], prev: null, skip: false })
+  const [, setHistoryVersion] = useState(0)
+  const snapshot = useMemo(
+    () => ({ pixelColors, paletteColors, symbolOverrides }),
+    [pixelColors, paletteColors, symbolOverrides],
+  )
+
+  useEffect(() => {
+    const h = historyRef.current
+    if (h.skip || !h.prev) {
+      h.skip = false
+      h.prev = snapshot
+      return
+    }
+    if (isPainting || h.prev === snapshot) return // wait for the stroke to finish
+    h.undo.push(h.prev)
+    if (h.undo.length > HISTORY_LIMIT) h.undo.shift()
+    h.redo = []
+    h.prev = snapshot
+    setHistoryVersion((v) => v + 1)
+  }, [snapshot, isPainting])
+
+  const resetHistory = () => {
+    const h = historyRef.current
+    h.undo = []
+    h.redo = []
+    h.skip = true
+    setHistoryVersion((v) => v + 1)
+  }
+
+  const applySnapshot = (snap) => {
+    historyRef.current.skip = true
+    setPixelColors(snap.pixelColors)
+    setPaletteColors(snap.paletteColors)
+    setSymbolOverrides(snap.symbolOverrides)
+    setColorCount(String(snap.paletteColors.length))
+    setSelectedBrushIndex((index) => Math.min(index, snap.paletteColors.length - 1))
+    setHistoryVersion((v) => v + 1)
+  }
+
+  const handleUndo = () => {
+    const h = historyRef.current
+    if (isPainting || h.undo.length === 0) return
+    h.redo.push(h.prev)
+    applySnapshot(h.undo.pop())
+  }
+
+  const handleRedo = () => {
+    const h = historyRef.current
+    if (isPainting || h.redo.length === 0) return
+    h.undo.push(h.prev)
+    applySnapshot(h.redo.pop())
+  }
+
+  const canUndo = !!project && historyRef.current.undo.length > 0
+  const canRedo = !!project && historyRef.current.redo.length > 0
+
+  // Tool shortcuts (edit mode only; ignored while typing or with modifier keys).
+  useEffect(() => {
+    if (!project || editorMode !== 'edit' || showMergeModal || pendingImage) return undefined
+    const onKeyDown = (event) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return
+      const target = event.target
+      if (target instanceof HTMLElement && target.closest('input, textarea, select, [contenteditable]')) return
+      const key = event.key.toLowerCase()
+      const tool = TOOLS.find((t) => t.key === key)
+      if (tool) {
+        setEditTool(tool.id)
+      } else if (key === 'm') {
+        setShowMergeModal(true)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [editorMode, pendingImage, project, showMergeModal])
+
+  const handleExportPdf = async ({ mode, pageSize }) => {
+    const { exportPatternPdf } = await import('./utils/exportPdf')
+    await exportPatternPdf({
+      project,
+      pixelColors,
+      legendEntries,
+      mode,
+      pageSize,
+    })
+    setShowExportModal(false)
+  }
+
   const serializeProjectToTap = () => {
     if (!project) return null
 
@@ -469,6 +610,9 @@ function App() {
         ...(isCrossStitch ? { craft: 'crossStitch', aidaCount: project.aidaCount } : {}),
       },
       paletteColors,
+      ...(isCrossStitch && Object.keys(symbolOverrides).length > 0
+        ? { symbols: symbolOverrides }
+        : {}),
       pixelColors,
       progress: {
         editorMode,
@@ -564,6 +708,7 @@ function App() {
             : 0
         const clampedTier = Math.max(0, Math.min(maxTierIndex, savedTier))
 
+        resetHistory()
         const nextCraft = parsed.project.craft === 'crossStitch' ? 'crossStitch' : 'crochet'
         const savedAida = parsed.project.aidaCount
         setProject({
@@ -578,6 +723,14 @@ function App() {
         if ((nextCraft === 'crossStitch') !== isCrossStitch) {
           setEditorMode('edit')
         }
+
+        const savedSymbols = {}
+        if (parsed.symbols && typeof parsed.symbols === 'object') {
+          for (const [hex, id] of Object.entries(parsed.symbols)) {
+            if (nextPaletteColors.includes(hex) && SYMBOL_IDS.has(id)) savedSymbols[hex] = id
+          }
+        }
+        setSymbolOverrides(nextCraft === 'crossStitch' ? savedSymbols : {})
 
         setPaletteColors(nextPaletteColors)
         setColorCount(String(nextPaletteColors.length))
@@ -611,6 +764,20 @@ function App() {
 
   const openImageDialog = () => {
     imageInputRef.current?.click()
+  }
+
+  const handleImportConfirm = (result) => {
+    if (!project || result.paletteColors.length === 0) return
+    setPendingImage(null)
+    setPaletteColors(result.paletteColors)
+    setColorCount(String(result.paletteColors.length))
+    setSelectedBrushIndex(0)
+    setPixelColors(result.pixelColors)
+    setActiveCrochetRow(project.height - 1)
+    setActiveC2cTier(0)
+    setCrochetPattern('sideToSide')
+    setEditorMode('edit')
+    setBottomRowDirection('right')
   }
 
   const handleImageFilePicked = async (event) => {
@@ -656,54 +823,16 @@ function App() {
         throw new Error('Unable to create canvas context.')
       }
 
-      // Composite over white so transparent images still quantize predictably.
-      ctx.fillStyle = '#ffffff'
-      ctx.fillRect(0, 0, canvas.width, canvas.height)
+      // Keep alpha (no white fill) so background removal can honor transparency.
       ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
-
       const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height)
 
-      const pixels = []
-      // Extract RGB triples (skip alpha, we already composited to white).
-      for (let i = 0; i < imageData.data.length; i += 4) {
-        pixels.push([
-          imageData.data[i],
-          imageData.data[i + 1],
-          imageData.data[i + 2],
-        ])
-      }
-
-      const quantized = quantizeMedianCut(pixels, desiredCount)
-      const { palette } = quantized
-      let { indexMap } = quantized
-      if (!palette.length || indexMap.length !== pixels.length) {
-        throw new Error('Failed to quantize image.')
-      }
-
-      let nextPaletteColors = palette.map((c) => rgbToHex(c.r, c.g, c.b))
-      if (isCrossStitch) {
-        // Snap each quantized color to the closest official DMC thread (Lab distance),
-        // merging colors that land on the same thread.
-        const snapped = palette.map((c) => nearestDmc(c.r, c.g, c.b).hex)
-        nextPaletteColors = snapped.filter((hex, i) => snapped.indexOf(hex) === i)
-        const remap = snapped.map((hex) => nextPaletteColors.indexOf(hex))
-        indexMap = indexMap.map((paletteIndex) => remap[paletteIndex])
-      }
-      const nextPixelColors = indexMap.map((paletteIndex) =>
-        nextPaletteColors[
-          Math.max(0, Math.min(nextPaletteColors.length - 1, paletteIndex))
-        ],
-      )
-
-      setPaletteColors(nextPaletteColors)
-      setColorCount(String(nextPaletteColors.length))
-      setSelectedBrushIndex(0)
-      setPixelColors(nextPixelColors)
-      setActiveCrochetRow(project.height - 1)
-      setActiveC2cTier(0)
-      setCrochetPattern('sideToSide')
-      setEditorMode('edit')
-      setBottomRowDirection('right')
+      setPendingImage({
+        rgba: imageData.data,
+        width: canvas.width,
+        height: canvas.height,
+        colorCount: desiredCount,
+      })
     } catch (err) {
       const message =
         err && typeof err === 'object' && 'message' in err ? err.message : 'Unknown error'
@@ -713,9 +842,90 @@ function App() {
     }
   }
 
+  const canExport = isCrossStitch && legendEntries.length > 0
+  const fileItems = [
+    { label: 'New Project', onSelect: handleNewProject },
+    { label: 'Open .tap...', shortcut: 'Mod+O', onSelect: openLoadDialog },
+    { separator: true },
+    {
+      label: 'Save .tap',
+      shortcut: 'Mod+S',
+      onSelect: saveProjectAsTap,
+      disabled: !project,
+      disabledReason: 'Create a project first',
+    },
+    {
+      label: 'Export PDF...',
+      shortcut: 'Mod+Shift+E',
+      onSelect: () => setShowExportModal(true),
+      hidden: !isCrossStitch,
+      disabled: !canExport,
+      disabledReason: 'Add some stitches first',
+    },
+    {
+      label: 'Print pattern',
+      shortcut: 'Mod+P',
+      onSelect: () => window.print(),
+      hidden: !isCrossStitch,
+    },
+  ]
+
+  // File-menu shortcuts. A ref keeps the listener current without re-binding every render.
+  const fileItemsRef = useRef(fileItems)
+  fileItemsRef.current = fileItems
+  const historyActionsRef = useRef({})
+  historyActionsRef.current = {
+    undo: handleUndo,
+    redo: handleRedo,
+    blocked: !project || !!pendingImage || showMergeModal || showExportModal || !!symbolPickerHex,
+  }
+  useEffect(() => {
+    const onKeyDown = (event) => {
+      if (!(event.metaKey || event.ctrlKey) || event.altKey) return
+      const key = event.key.toLowerCase()
+      const typing =
+        event.target instanceof HTMLElement &&
+        event.target.closest('input:not([type=range]):not([type=file]), textarea, select, [contenteditable]')
+      if (key === 'z' || (key === 'y' && event.ctrlKey && !event.metaKey)) {
+        if (typing || historyActionsRef.current.blocked) return
+        event.preventDefault()
+        if (key === 'y' || event.shiftKey) historyActionsRef.current.redo()
+        else historyActionsRef.current.undo()
+        return
+      }
+      const wanted = `${event.shiftKey ? 'SHIFT+' : ''}${key.toUpperCase()}`
+      const item = fileItemsRef.current.find(
+        (entry) =>
+          entry.shortcut &&
+          entry.shortcut.replace('Mod+', '').toUpperCase() === wanted &&
+          !entry.hidden,
+      )
+      if (!item || item.shortcut === 'Mod+P') return // leave the browser's own print
+      event.preventDefault()
+      if (!item.disabled) item.onSelect()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
+
   return (
     <>
-      <TopNav onNewProject={handleNewProject} />
+      <TopNav
+        fileItems={fileItems}
+        onUndo={handleUndo}
+        onRedo={handleRedo}
+        canUndo={canUndo}
+        canRedo={canRedo}
+        projectName={project?.name ?? ''}
+        onRename={(name) => setProject((previous) => (previous ? { ...previous, name } : previous))}
+      />
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".tap,.json,application/json"
+        style={{ display: 'none' }}
+        onChange={handleTapFilePicked}
+      />
       <main className="app">
         <section className="panel controls-panel">
           {!project ? (
@@ -735,24 +945,6 @@ function App() {
             />
           ) : (
             <>
-              <div className="file-actions">
-                <button type="button" onClick={saveProjectAsTap}>
-                  Save .tap
-        </button>
-
-                <button type="button" onClick={openLoadDialog}>
-                  Load .tap
-                </button>
-
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept=".tap,.json,application/json"
-                  style={{ display: 'none' }}
-                  onChange={handleTapFilePicked}
-                />
-        </div>
-
               <div className="mode-toggle">
                 <button
                   type="button"
@@ -795,13 +987,9 @@ function App() {
                   />
         </div>
 
-                <EditToolbar
-                  editTool={editTool}
-                  onEditToolChange={setEditTool}
-                  onOpenMergeModal={() => setShowMergeModal(true)}
-                />
 
                 <PalettePanel
+                  symbolsByHex={symbolsByHex}
                   colorCount={colorCount}
                   paletteColors={paletteColors}
                   selectedBrushIndex={selectedBrushIndex}
@@ -843,6 +1031,32 @@ function App() {
           )}
       </section>
 
+      {pendingImage && (
+        <ImageImportModal
+          rgba={pendingImage.rgba}
+          width={pendingImage.width}
+          height={pendingImage.height}
+          colorCount={pendingImage.colorCount}
+          isCrossStitch={isCrossStitch}
+          onConfirm={handleImportConfirm}
+          onCancel={() => setPendingImage(null)}
+        />
+      )}
+      {showExportModal && (
+        <ExportPdfModal onExport={handleExportPdf} onCancel={() => setShowExportModal(false)} />
+      )}
+      {symbolPickerHex && (
+        <SymbolPickerModal
+          title={`Symbol for ${getDmcByHex(symbolPickerHex) ? `DMC ${getDmcByHex(symbolPickerHex).number}` : symbolPickerHex}`}
+          currentId={symbolsByHex[symbolPickerHex]}
+          takenIds={new Set(Object.values(symbolsByHex))}
+          onPick={(id) => {
+            setSymbolOverrides((previous) => ({ ...previous, [symbolPickerHex]: id }))
+            setSymbolPickerHex(null)
+          }}
+          onCancel={() => setSymbolPickerHex(null)}
+        />
+      )}
       {showMergeModal && (
         <MergeBrushesModal
           paletteColors={paletteColors}
@@ -852,7 +1066,14 @@ function App() {
         />
       )}
 
-        <section className="panel">
+        <section className="panel workspace">
+          {project && editorMode === 'edit' && (
+            <EditToolbar
+              editTool={editTool}
+              onEditToolChange={setEditTool}
+              onOpenMergeModal={() => setShowMergeModal(true)}
+            />
+          )}
           {project ? (
             <div className={`pixel-grid-container${isCrossStitch ? ' pixel-grid-container--legend' : ''}`}>
               <div className="pixel-zoom-controls">
@@ -898,6 +1119,7 @@ function App() {
               {isCrossStitch && (
                 <CrossStitchLegend
                   entries={legendEntries}
+                  onChangeSymbol={setSymbolPickerHex}
                   bwMode={bwMode && editorMode === 'crossStitch'}
                 />
               )}

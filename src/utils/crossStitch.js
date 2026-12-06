@@ -1,14 +1,3 @@
-// Distinct, print-friendly symbols (readable in black & white). Assigned per palette slot.
-export const STITCH_SYMBOLS = [
-  '●', '■', '▲', '▼', '◆', '★', '✚', '✕', '○', '□', '△', '▽', '◇', '☆', '♥', '♣',
-  '♠', '♦', '✱', '▬', '◐', '◑', '◒', '◓', '⬟', '⬢', '≡', '※', '¤', '§', '¶', '$',
-  '#', '%', '&', '@', '+', '=', '?', '!', 'A', 'B', 'C', 'D', 'E', 'F', 'H', 'K',
-  'M', 'N', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', 'Ω', 'Σ', 'Δ', 'Φ', 'Ψ',
-]
-
-export const getSymbol = (paletteIndex) =>
-  STITCH_SYMBOLS[paletteIndex] ?? String(paletteIndex + 1)
-
 export const AIDA_COUNTS = [11, 14, 16, 18, 22]
 export const DEFAULT_AIDA_COUNT = 14
 

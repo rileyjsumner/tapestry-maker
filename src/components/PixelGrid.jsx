@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef } from 'react'
 import CrochetC2cArrows from './CrochetC2cArrows'
 import CrochetRowArrows from './CrochetRowArrows'
+import StitchSymbol from './StitchSymbol'
 import { contrastColor, EMPTY_COLOR } from '../utils/crossStitch'
 import {
   getTierCellIndices,
@@ -184,7 +185,7 @@ function PixelGrid({
 
         const pixelCol = pixelIndex % project.width
         const isStitched = isCrossStitch && colorValue !== EMPTY_COLOR
-        const symbol = isStitched ? symbolsByHex?.[colorValue] : null
+        const symbolId = isStitched ? symbolsByHex?.[colorValue] : null
         const tenClasses = isCrossStitch
           ? `${(pixelCol + 1) % 10 === 0 ? ' ten-col' : ''}${(pixelRow + 1) % 10 === 0 ? ' ten-row' : ''}`
           : ''
@@ -197,7 +198,6 @@ function PixelGrid({
             style={{
               backgroundColor: bwMode && isCrossStitch ? '#ffffff' : colorValue,
               color: bwMode ? '#000000' : contrastColor(colorValue),
-              fontSize: isCrossStitch ? `${cellSize * 0.7 * pixelZoom}px` : undefined,
               width: `${cellSize * pixelZoom}px`,
               height: `${cellSize * pixelZoom}px`,
             }}
@@ -209,7 +209,7 @@ function PixelGrid({
               editorMode === 'edit' ? () => onPixelPointerEnter(pixelIndex) : undefined
             }
           >
-            {symbol}
+            {symbolId && <StitchSymbol id={symbolId} />}
           </button>
         )
       })}

@@ -1,4 +1,6 @@
-function CrossStitchLegend({ entries, bwMode }) {
+import StitchSymbol from './StitchSymbol'
+
+function CrossStitchLegend({ entries, bwMode, onChangeSymbol }) {
   if (entries.length === 0) {
     return null
   }
@@ -19,7 +21,17 @@ function CrossStitchLegend({ entries, bwMode }) {
         <tbody>
           {entries.map((entry) => (
             <tr key={entry.hex}>
-              <td className="legend-symbol">{entry.symbol}</td>
+              <td className="legend-symbol">
+                <button
+                  type="button"
+                  className="legend-symbol-btn"
+                  title="Change symbol"
+                  aria-label={`Change symbol for ${entry.name}`}
+                  onClick={() => onChangeSymbol?.(entry.hex)}
+                >
+                  <StitchSymbol id={entry.symbol} size="100%" />
+                </button>
+              </td>
               <td>
                 {!bwMode && (
                   <span className="dmc-swatch" style={{ backgroundColor: entry.hex }} />
